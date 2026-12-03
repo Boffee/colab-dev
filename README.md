@@ -8,7 +8,7 @@ Keep your source code, Git branches, and AI agent sessions **permanently on your
 
 ```bash
 # Install (automatically bundles google-colab-cli)
-uv tool install git+https://github.com/Boffee/colab-dev
+uv tool install colab-dev  # or: pip install colab-dev
 
 # Guided first-time setup (Google Colab sign-in, Ed25519 SSH key, optional agent skills & ~/.ssh/config)
 # Or skip this and jump straight into `colab-dev t4 <cmd>` to sign in on first use.
