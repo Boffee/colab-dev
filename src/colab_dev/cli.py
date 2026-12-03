@@ -702,9 +702,10 @@ def build_parser() -> argparse.ArgumentParser:
     types_str = ", ".join(sorted(ALL_RUNTIME_TYPES))
     epilog = (
         "Examples:\n"
-        "  colab-dev t4 pytest tests/ -k sm75             Run tests on T4 (syncs repo & venv)\n"
-        "  colab-dev t4 --timeout 5m --idle 30m python a  Tool flags go BEFORE the command\n"
-        "  colab-dev t4:2 python benchmarks/bench.py      Use a second independent T4\n"
+        "  colab-dev t4 pytest tests/                     Run tests on T4 (syncs repo & venv)\n"
+        "  colab-dev a100 --timeout 10m --idle 30m python train.py\n"
+        "                                                 Tool flags go BEFORE the command\n"
+        "  colab-dev t4:2 python eval.py                  Use a second independent T4\n"
         "  colab-dev config t4 --add ../sibling-repo      Persist an extra repo on t4\n"
         "  colab-dev config t4 --idle 45m --env K=V       Persist auto-stop & env vars on t4\n"
         "  colab-dev pull t4 outputs/report.json          Copy a remote file back locally\n"
