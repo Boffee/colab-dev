@@ -1,0 +1,493 @@
+"""Unit tests for colab-dev (pure local, no network/Colab required)."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from colab_dev.cli import (
+    _cmd_config,
+    _first_subcommand_index,
+    _insert_command_separator,
+    _rewrite_shorthand_argv,
+    build_parser,
+)
+from colab_dev.config import (
+    add_session_sync,
+    clear_session_config,
+    load_project_config,
+    load_session_config,
+    merge_sync_specs,
+    parse_env_pairs,
+    parse_sync_spec,
+    remove_session_sync,
+)
+from colab_dev.skill import read_bundled_skill, resolve_agents
+from colab_dev.ssh import SSH_INCLUDE_BEGIN, SSH_INCLUDE_END, _strip_managed_block
+from colab_dev.sync import (
+    WorkspaceInfo,
+    build_remote_exec_command,
+    compute_env_spec,
+    detect_workspace,
+    list_git_sync_files,
+)
+from colab_dev.targets import parse_duration_seconds, parse_target
+
+
+def test_parse_targets():
+    t4 = parse_target("t4")
+    assert t4.session_name == "colab-t4"
+    assert t4.new_args() == ["new", "-s", "colab-t4", "--gpu", "T4", "--high-mem"]
+
+    t4_2 = parse_target("t4:2")
+    assert t4_2.session_name == "colab-t4-2"
+    assert t4_2.new_args() == ["new", "-s", "colab-t4-2", "--gpu", "T4", "--high-mem"]
+
+    t4_std = parse_target("T4:bench", std_mem=True)
+    assert t4_std.session_name == "colab-t4-bench"
+    assert t4_std.new_args() == ["new", "-s", "colab-t4-bench", "--gpu", "T4"]
+
+    l4 = parse_target("l4")
+    assert l4.new_args() == ["new", "-s", "colab-l4", "--gpu", "L4"]
+
+    tpu = parse_target("v6e1:train")
+    assert tpu.session_name == "colab-v6e1-train"
+    assert tpu.new_args() == ["new", "-s", "colab-v6e1-train", "--tpu", "v6e1"]
+
+    cpu = parse_target("cpu:build")
+    assert cpu.session_name == "colab-cpu-build"
+    assert cpu.new_args() == ["new", "-s", "colab-cpu-build", "--high-mem"]
+
+    from_session = parse_target("colab-a100-exp1")
+    assert from_session.runtime_type == "a100"
+    assert from_session.label == "exp1"
+    assert from_session.session_name == "colab-a100-exp1"
+
+    with pytest.raises(ValueError):
+        parse_target("rtx4090")
+
+    with pytest.raises(ValueError):
+        parse_target("t4:bad label!")
+
+
+def test_parse_duration_and_env():
+    assert parse_duration_seconds("0") == 0
+    assert parse_duration_seconds("45") == 45
+    assert parse_duration_seconds("30s") == 30
+    assert parse_duration_seconds("15m") == 900
+    assert parse_duration_seconds("2h") == 7200
+    assert parse_duration_seconds("1d") == 86400
+    with pytest.raises(ValueError):
+        parse_duration_seconds("abc")
+
+    assert parse_env_pairs(["FOO=bar", "A_1=x=y"]) == {"FOO": "bar", "A_1": "x=y"}
+    with pytest.raises(ValueError):
+        parse_env_pairs(["NOEQUALS"])
+    with pytest.raises(ValueError):
+        parse_env_pairs(["1BAD=x"])
+
+
+def test_cli_shorthand_and_separator():
+    assert _rewrite_shorthand_argv(["t4", "pytest", "-k", "sm75"]) == [
+        "run",
+        "t4",
+        "pytest",
+        "-k",
+        "sm75",
+    ]
+    assert _rewrite_shorthand_argv(["ls"]) == ["ls"]
+    assert _rewrite_shorthand_argv(["--version"]) == ["--version"]
+
+    raw = [
+        "-C",
+        "/tmp",
+        "t4:2",
+        "--idle",
+        "30m",
+        "--timeout",
+        "5m",
+        "--reinstall",
+        "--add",
+        "/tmp",
+        "pytest",
+        "-n0",
+        "-k",
+        "sm75",
+    ]
+    rewritten = _rewrite_shorthand_argv(raw)
+    idx = _first_subcommand_index(rewritten)
+    final = [*rewritten[:idx], *_insert_command_separator(rewritten[idx:])]
+    parsed = build_parser().parse_args(final)
+    assert parsed.cwd == "/tmp"
+    assert parsed.target == "t4:2"
+    assert parsed.idle == "30m"
+    assert parsed.timeout == "5m"
+    assert parsed.reinstall is True
+    assert parsed.add == ["/tmp"]
+    assert parsed.command == ["pytest", "-n0", "-k", "sm75"]
+
+    parsed_pull = build_parser().parse_args(["pull", "t4", "out/a.json", "-o", "./local"])
+    assert parsed_pull.target == "t4"
+    assert parsed_pull.remote_paths == ["out/a.json"]
+    assert parsed_pull.dest == "./local"
+
+
+def test_strip_managed_ssh_block():
+    sample = (
+        f"{SSH_INCLUDE_BEGIN}\nInclude /tmp/x\n{SSH_INCLUDE_END}\n\nHost github.com\n    User git\n"
+    )
+    assert _strip_managed_block(sample) == "Host github.com\n    User git\n"
+
+
+def test_git_sync_file_listing_and_env_stamp(tmp_path: Path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".gitignore").write_text("ignored.txt\n.venv/\n")
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "demo"\n')
+    (tmp_path / "uv.lock").write_text("version = 1\n")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("print(1)\n")
+    (tmp_path / "ignored.txt").write_text("secret\n")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "bin").write_text("x\n")
+
+    ws = detect_workspace(tmp_path / "src")
+    assert ws.is_git
+    assert ws.local_root == tmp_path.resolve()
+    assert ws.rel_cwd == Path("src")
+    assert ws.remote_cwd.endswith("/src")
+
+    files = list_git_sync_files(tmp_path)
+    assert "src/app.py" in files
+    assert "pyproject.toml" in files
+    assert "ignored.txt" not in files
+    assert ".venv/bin" not in files
+
+    mode, h1 = compute_env_spec(tmp_path)
+    assert mode == "uv_project"
+    assert h1 is not None
+    (tmp_path / "uv.lock").write_text("version = 2\n")
+    _, h2 = compute_env_spec(tmp_path)
+    assert h1 != h2
+
+
+def test_build_remote_exec_command():
+    ws = WorkspaceInfo(local_root=Path("/tmp/myrepo"), rel_cwd=Path("sub"), is_git=True)
+    cmd = build_remote_exec_command(
+        ws,
+        ["pytest", "-k", "sm 75"],
+        env_vars={"TRITON_DEFAULT_FP_FUSION": "1"},
+        timeout_seconds=300,
+    )
+    assert "cd /content/work/myrepo/sub" in cmd
+    assert "TRITON_CACHE_DIR=/content/.cache/triton" in cmd
+    assert "TRITON_DEFAULT_FP_FUSION=1" in cmd
+    assert "timeout --foreground --kill-after=10s 300s pytest -k 'sm 75'" in cmd
+
+
+def test_bundled_skill_and_agent_resolution():
+    text = read_bundled_skill()
+    assert "name: colab-dev" in text
+    assert resolve_agents("all") == ["agy", "claude", "codex"]
+    assert resolve_agents("claude") == ["claude"]
+    with pytest.raises(ValueError):
+        resolve_agents("unknown-agent")
+
+
+def test_parse_sync_spec_and_merge(tmp_path: Path):
+    sibling = tmp_path / "piper-kernels"
+    sibling.mkdir()
+    secret = tmp_path / "gcs-key.json"
+    secret.write_text("{}\n")
+
+    s1 = parse_sync_spec("piper-kernels", base_dir=tmp_path)
+    assert s1.local_path == sibling.resolve()
+    assert s1.remote_path == "/content/work/piper-kernels"
+
+    s2 = parse_sync_spec(f"{secret}:/content/gcs-key.json")
+    assert s2.local_path == secret.resolve()
+    assert s2.remote_path == "/content/gcs-key.json"
+
+    s3 = parse_sync_spec("piper-kernels:custom/dir", base_dir=tmp_path)
+    assert s3.remote_path == "/content/work/custom/dir"
+
+    merged = merge_sync_specs(
+        [s1, s2],
+        [s1],
+        skip_local=sibling.resolve(),
+        skip_remote="/content/work/piper-kernels",
+    )
+    assert merged == [s2]
+
+    with pytest.raises(FileNotFoundError):
+        parse_sync_spec("does-not-exist", base_dir=tmp_path)
+
+
+def test_project_config_precedence(tmp_path: Path):
+    sib_a = tmp_path / "sib-a"
+    sib_b = tmp_path / "sib-b"
+    sib_a.mkdir()
+    sib_b.mkdir()
+    proj = tmp_path / "app"
+    proj.mkdir()
+
+    (proj / "pyproject.toml").write_text(
+        '[project]\nname = "app"\n\n'
+        "[tool.colab-dev]\n"
+        'add = ["../sib-a"]\n'
+        'idle = "30m"\n'
+        'uv_args = ["--dev"]\n'
+        "[tool.colab-dev.env]\n"
+        'A = "1"\n'
+        'B = "2"\n'
+    )
+    (proj / ".colab-dev.local.toml").write_text(
+        'add = ["../sib-b:/content/b"]\nidle = "15m"\n[env]\nB = "override"\n'
+    )
+
+    cfg = load_project_config(proj)
+    assert cfg.idle == "15m"
+    assert cfg.uv_args == ("--dev",)
+    assert cfg.env == {"A": "1", "B": "override"}
+    assert [(s.local_path, s.remote_path) for s in cfg.syncs] == [
+        (sib_a.resolve(), "/content/work/sib-a"),
+        (sib_b.resolve(), "/content/b"),
+    ]
+
+
+def test_session_config_cli_and_masking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import colab_dev.cli as cli_mod
+    import colab_dev.config as cfg_mod
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(cfg_mod, "STATE_DIR", state_dir)
+    monkeypatch.setattr(cfg_mod, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(cli_mod, "check_control_master", lambda _s: False)
+    monkeypatch.setattr(cli_mod, "session_exists", lambda _s: False)
+    monkeypatch.setattr(cli_mod, "get_watchdog_info", lambda _s: (None, 0))
+    monkeypatch.setattr(cli_mod, "cancel_watchdog", lambda _s: None)
+
+    repo_a = tmp_path / "repo-a"
+    repo_b = tmp_path / "repo-b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+
+    # Configure path, env var, and idle timer via `colab-dev config t4 ...`
+    p = build_parser()
+    args = p.parse_args(
+        [
+            "config",
+            "t4",
+            "--add",
+            str(repo_a),
+            "--add",
+            f"{repo_b}:/content/b",
+            "--env",
+            "HF_TOKEN=super_secret_value",
+            "--idle",
+            "45m",
+        ]
+    )
+    assert _cmd_config(args) == 0
+
+    saved = load_session_config("colab-t4")
+    assert len(saved.syncs) == 2
+    assert saved.env == {"HF_TOKEN": "super_secret_value"}
+    assert saved.idle == "45m"
+
+    # Viewing config must print key name but NEVER echo the secret value.
+    capsys.readouterr()
+    assert _cmd_config(p.parse_args(["config", "t4"])) == 0
+    out = capsys.readouterr().out
+    assert "HF_TOKEN" in out
+    assert "super_secret_value" not in out
+
+    # Remove one path and unset env var.
+    rm_args = p.parse_args(["config", "t4", "--remove", "repo-a", "--unset-env", "HF_TOKEN"])
+    assert _cmd_config(rm_args) == 0
+    saved = load_session_config("colab-t4")
+    assert [s.remote_path for s in saved.syncs] == ["/content/b"]
+    assert saved.env == {}
+
+    # Clear all settings.
+    assert _cmd_config(p.parse_args(["config", "t4", "--clear"])) == 0
+    assert load_session_config("colab-t4").is_empty()
+
+    # Low-level add/remove helpers still behave idempotently.
+    spec_a = parse_sync_spec(str(repo_a))
+    _, changed = add_session_sync("colab-t4", spec_a)
+    assert changed
+    assert remove_session_sync("colab-t4", "repo-a") == [spec_a]
+    assert not clear_session_config("colab-t4")
+
+
+def test_unauthenticated_detection_and_tty_handling(monkeypatch: pytest.MonkeyPatch):
+    import colab_dev.colab as colab_mod
+
+    assert colab_mod.is_unauthenticated_output(
+        "", "To authorize colab-cli, visit this URL:\nEOFError: EOF when reading a line"
+    )
+    assert not colab_mod.is_unauthenticated_output("[colab-t4] endpoint", "")
+
+    unauth_res = subprocess.CompletedProcess(
+        args=["colab", "whoami"],
+        returncode=1,
+        stdout="",
+        stderr="To authorize colab-cli...\nEnter the authorization code: EOFError",
+    )
+    monkeypatch.setattr(colab_mod, "run_colab", lambda *a, **kw: unauth_res)
+
+    # Non-TTY (e.g. coding agent): must fail fast with actionable message, never hang.
+    monkeypatch.setattr(colab_mod, "is_interactive_tty", lambda: False)
+    with pytest.raises(RuntimeError, match="colab-dev login"):
+        colab_mod.ensure_colab_auth(allow_interactive=True)
+
+    # Interactive TTY: triggers interactive_login() seamlessly.
+    called: list[bool] = []
+    monkeypatch.setattr(colab_mod, "is_interactive_tty", lambda: True)
+    monkeypatch.setattr(colab_mod, "interactive_login", lambda **kw: called.append(True))
+    assert colab_mod.ensure_colab_auth(allow_interactive=True) is False
+    assert called == [True]
+
+    # Missing colaboratory scope raises clear --reauth guidance.
+    bad_scope = subprocess.CompletedProcess(
+        args=["colab", "whoami"],
+        returncode=0,
+        stdout="Email: user@gmail.com\nScopes:\n  - openid\n",
+        stderr="",
+    )
+    monkeypatch.setattr(colab_mod, "run_colab", lambda *a, **kw: bad_scope)
+    with pytest.raises(RuntimeError, match="colaboratory"):
+        colab_mod.ensure_colab_auth(allow_interactive=True)
+
+
+def test_setup_wizard_flow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import colab_dev.cli as cli_mod
+
+    key_path = tmp_path / "id_ed25519"
+    key_path.write_text("dummy\n")
+    skill_path = tmp_path / "skills" / "SKILL.md"
+    ssh_cfg = tmp_path / "ssh_config"
+
+    monkeypatch.setattr(cli_mod, "is_interactive_tty", lambda: True)
+    monkeypatch.setattr(cli_mod, "ensure_colab_auth", lambda **kw: True)
+    monkeypatch.setattr(cli_mod, "find_ssh_identity", lambda: key_path)
+    monkeypatch.setattr(cli_mod, "ensure_ssh_config", lambda: ssh_cfg)
+    monkeypatch.setattr(cli_mod, "resolve_agents", lambda _a: ["agy"])
+    monkeypatch.setattr(cli_mod, "AGENT_SKILL_TARGETS", {"agy": skill_path})
+    monkeypatch.setattr(cli_mod, "USER_SSH_CONFIG", tmp_path / "user_ssh_config")
+
+    installed_calls: list[str] = []
+
+    def fake_install_skills(agent: str):
+        installed_calls.append(agent)
+        skill_path.parent.mkdir(parents=True, exist_ok=True)
+        skill_path.write_text("skill\n")
+        return [("agy", skill_path)]
+
+    monkeypatch.setattr(cli_mod, "install_skills", fake_install_skills)
+
+    # Answer 'y' to skill install, '' (default No) to ~/.ssh/config modification.
+    answers = iter(["y", ""])
+    monkeypatch.setattr("builtins.input", lambda _p="": next(answers))
+
+    args = build_parser().parse_args(["setup"])
+    assert cli_mod._cmd_setup(args) == 0
+    assert installed_calls == ["auto"]
+    assert not (tmp_path / "user_ssh_config").exists()
+
+    # Non-TTY setup must fail fast with exit code 1.
+    monkeypatch.setattr(cli_mod, "is_interactive_tty", lambda: False)
+    assert cli_mod._cmd_setup(args) == 1
+
+
+def test_file_lock_serializes_concurrent_prep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import threading
+    import time
+
+    import colab_dev.targets as targets_mod
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(targets_mod, "STATE_DIR", state_dir)
+    monkeypatch.setattr(targets_mod, "ensure_dirs", lambda: None)
+
+    in_critical = 0
+    max_overlap = 0
+    guard = threading.Lock()
+
+    def worker():
+        nonlocal in_critical, max_overlap
+        with targets_mod.file_lock("prepare-colab-t4"):
+            with guard:
+                in_critical += 1
+                max_overlap = max(max_overlap, in_critical)
+            time.sleep(0.03)
+            with guard:
+                in_critical -= 1
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert max_overlap == 1
+
+
+def test_cleanup_all_sockets_handles_hashed_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import colab_dev.ssh as ssh_mod
+
+    socks_dir = tmp_path / "sockets"
+    socks_dir.mkdir()
+    hashed_sock = socks_dir / "deadbeef0123456789abcdef.sock"
+    hashed_sock.write_text("")
+
+    monkeypatch.setattr(ssh_mod, "SOCKETS_DIR", socks_dir)
+    monkeypatch.setattr(ssh_mod, "MANAGED_SSH_CONFIG", tmp_path / "nonexistent_ssh_config")
+
+    assert ssh_mod.cleanup_all_sockets() == 1
+    assert not hashed_sock.exists()
+
+
+def test_config_idle_zero_cancels_watchdog_when_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import colab_dev.cli as cli_mod
+    import colab_dev.config as cfg_mod
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    monkeypatch.setattr(cfg_mod, "STATE_DIR", state_dir)
+    monkeypatch.setattr(cfg_mod, "ensure_dirs", lambda: None)
+    monkeypatch.setattr(cli_mod, "check_control_master", lambda _s: False)
+    monkeypatch.setattr(cli_mod, "session_exists", lambda _s: False)
+
+    cancelled: list[str] = []
+    monkeypatch.setattr(cli_mod, "cancel_watchdog", lambda s: cancelled.append(s))
+
+    args = build_parser().parse_args(["config", "t4", "--idle", "0"])
+    assert _cmd_config(args) == 0
+    assert cancelled == ["colab-t4"]
+
+
+def test_stop_multiple_targets_does_not_short_circuit(monkeypatch: pytest.MonkeyPatch):
+    import colab_dev.cli as cli_mod
+
+    torn_down: list[str] = []
+
+    def fake_teardown(session_name: str) -> bool:
+        torn_down.append(session_name)
+        return session_name != "colab-t4"
+
+    monkeypatch.setattr(cli_mod, "_teardown_session", fake_teardown)
+
+    args = build_parser().parse_args(["stop", "t4", "a100"])
+    assert cli_mod._cmd_stop(args) == 1
+    assert torn_down == ["colab-t4", "colab-a100"]

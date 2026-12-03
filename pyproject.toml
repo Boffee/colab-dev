@@ -1,0 +1,48 @@
+[project]
+name = "colab-dev"
+version = "0.1.0"
+description = "Turn Google Colab runtimes into seamless, local-feeling dev environments for humans and coding agents."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["colab", "google-colab", "gpu", "tpu", "ssh", "dev", "ai-agents"]
+dependencies = [
+    "google-colab-cli>=0.8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Boffee/colab-dev"
+Repository = "https://github.com/Boffee/colab-dev.git"
+Issues = "https://github.com/Boffee/colab-dev/issues"
+
+[project.scripts]
+colab-dev = "colab_dev.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9.0,<1.0.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.400",
+    "pytest>=8.0",
+    "ruff>=0.8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pyright]
+include = ["src/colab_dev", "tests"]
+pythonVersion = "3.11"
+extraPaths = ["src"]
+typeCheckingMode = "standard"
