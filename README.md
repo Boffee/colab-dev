@@ -94,6 +94,7 @@ colab-dev skill install
 - **One-way sync:** Your laptop is always the source of truth (`local -> /content/work/<repo>`). Use `colab-dev pull` to copy remote outputs back.
 - **Auto Python env:** Installs `pyproject.toml` / `requirements.txt` once and only re-runs when dependencies change (`--no-env` to skip, `--reinstall` to force).
 - **Safe concurrency:** You can run multiple `colab-dev t4 ...` commands at the same time on the same GPU.
+- **Handles busy GPUs:** Automatically retries transient `502`/`503`/`504` allocation errors with a short flat pause and live progress up to `--wait` (default `10m`, `0` to fail fast).
 - **Clean & reversible:** Never edits `~/.ssh/config` unless you opt in (`colab-dev ssh-config install`).
 
 ## Uninstall

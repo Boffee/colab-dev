@@ -11,6 +11,7 @@ from pathlib import Path
 
 from colab_dev import __version__
 from colab_dev.colab import (
+    DEFAULT_PROVISION_WAIT_SECONDS,
     create_session,
     ensure_colab_auth,
     find_colab_bin,
@@ -104,7 +105,9 @@ SUBCOMMANDS = frozenset(
         "clean",
     }
 )
-_RUN_VALUE_FLAGS = frozenset({"--add", "--uv-args", "--idle", "--timeout", "--env", "--pull"})
+_RUN_VALUE_FLAGS = frozenset(
+    {"--add", "--uv-args", "--idle", "--wait", "--timeout", "--env", "--pull"}
+)
 _RUN_BOOL_FLAGS = frozenset(
     {"--std-mem", "--fresh", "--no-sync", "--no-env", "--reinstall", "--raw"}
 )
@@ -147,7 +150,12 @@ def _teardown_session(session_name: str) -> bool:
     return stop_session(session_name)
 
 
-def _ensure_ready(target: Target, *, fresh: bool = False) -> tuple[bool, bool]:
+def _ensure_ready(
+    target: Target,
+    *,
+    fresh: bool = False,
+    wait_seconds: int = DEFAULT_PROVISION_WAIT_SECONDS,
+) -> tuple[bool, bool]:
     """Ensure `target` is provisioned and reachable. Returns (reused_warm_conn, created_new)."""
     session = target.session_name
     _maybe_create_ssh_key()
@@ -159,7 +167,7 @@ def _ensure_ready(target: Target, *, fresh: bool = False) -> tuple[bool, bool]:
         invalidate_session_cache(session)
         if session_exists(session):
             stop_session(session)
-        create_session(target)
+        create_session(target, wait_seconds=wait_seconds)
         return False, True
 
     if check_control_master(session):
@@ -176,7 +184,7 @@ def _ensure_ready(target: Target, *, fresh: bool = False) -> tuple[bool, bool]:
         stop_session(session)
 
     close_control_master(session)
-    create_session(target)
+    create_session(target, wait_seconds=wait_seconds)
     return False, True
 
 
@@ -206,6 +214,7 @@ def _prepare_sync_and_env(
     proj_cfg = load_project_config(ws.local_root)
     cli_syncs = [parse_sync_spec(raw) for raw in (args.add or [])]
     cli_env = parse_env_pairs(getattr(args, "env", None))
+    wait_s = parse_duration_seconds(args.wait)
     uv_args = (
         args.uv_args.split()
         if args.uv_args
@@ -234,7 +243,7 @@ def _prepare_sync_and_env(
             if (fallback := sess_cfg.idle or proj_cfg.idle) is not None:
                 explicit_idle = parse_duration_seconds(fallback)
 
-        reused, created = _ensure_ready(target, fresh=args.fresh)
+        reused, created = _ensure_ready(target, fresh=args.fresh, wait_seconds=wait_s)
         if explicit_idle is not None:
             configure_watchdog(target.session_name, explicit_idle)
 
@@ -673,6 +682,11 @@ def _add_runtime_flags(p: argparse.ArgumentParser, *, include_exec_flags: bool =
     )
     p.add_argument(
         "--idle", default=None, help="Auto-stop after idle duration (e.g. 30m, 2h, 0 to disable)"
+    )
+    p.add_argument(
+        "--wait",
+        default="10m",
+        help="Max time to retry provisioning on 503/busy (default: 10m, 0 to fail fast)",
     )
     if include_exec_flags:
         p.add_argument(

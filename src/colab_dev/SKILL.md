@@ -23,6 +23,9 @@ colab-dev t4 python eval.py
 # Guard against hung processes with a per-command wall-clock timeout (exits 124)
 colab-dev t4 --timeout 10m python script.py
 
+# Adjust how long provisioning retries on transient 503/busy capacity (default: 10m, 0 to fail fast)
+colab-dev l4 --wait 20m pytest tests/
+
 # Persist session settings (survive VM restarts; cleared on `colab-dev stop`)
 colab-dev config t4 --add ../sibling-repo --idle 45m --env CUDA_LAUNCH_BLOCKING=1
 colab-dev config t4

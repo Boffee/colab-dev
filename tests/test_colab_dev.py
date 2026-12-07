@@ -106,6 +106,8 @@ def test_cli_shorthand_and_separator():
         "t4:2",
         "--idle",
         "30m",
+        "--wait",
+        "20m",
         "--timeout",
         "5m",
         "--reinstall",
@@ -123,6 +125,7 @@ def test_cli_shorthand_and_separator():
     assert parsed.cwd == "/tmp"
     assert parsed.target == "t4:2"
     assert parsed.idle == "30m"
+    assert parsed.wait == "20m"
     assert parsed.timeout == "5m"
     assert parsed.reinstall is True
     assert parsed.add == ["/tmp"]
@@ -491,3 +494,113 @@ def test_stop_multiple_targets_does_not_short_circuit(monkeypatch: pytest.Monkey
     args = build_parser().parse_args(["stop", "t4", "a100"])
     assert cli_mod._cmd_stop(args) == 1
     assert torn_down == ["colab-t4", "colab-a100"]
+
+
+def test_create_session_retries_503_with_flat_delay(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import colab_dev.colab as colab_mod
+
+    now = [0.0]
+    sleeps: list[float] = []
+    seen_envs: list[dict[str, str] | None] = []
+    outcomes = [
+        (30.0, 1, "", "[colab] Backend returned HTTP 503 while allocating L4."),
+        (30.0, 1, "", "[colab] Backend returned HTTP 502 while allocating L4."),
+        (2.5, 0, "[colab] Session READY.\n", ""),
+    ]
+
+    def fake_run_colab(args, **kw):
+        seen_envs.append(kw.get("env"))
+        dur, rc, out, err = outcomes.pop(0)
+        now[0] += dur
+        return subprocess.CompletedProcess(
+            args=["colab", *args], returncode=rc, stdout=out, stderr=err
+        )
+
+    def fake_sleep(secs: float) -> None:
+        sleeps.append(secs)
+        now[0] += secs
+
+    monkeypatch.setattr(colab_mod, "run_colab", fake_run_colab)
+    monkeypatch.setattr(colab_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(colab_mod.time, "sleep", fake_sleep)
+
+    colab_mod.create_session(parse_target("l4"), wait_seconds=600)
+
+    assert sleeps == [3, 3]
+    assert all(
+        env == {"COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_RETRY_BACKOFF": "0"}
+        for env in seen_envs
+    )
+    stderr = capsys.readouterr().err
+    assert "l4 busy (HTTP 503); retrying in 3s (attempt 2, 30s elapsed)" in stderr
+    assert "l4 busy (HTTP 502); retrying in 3s (attempt 3, 63s elapsed)" in stderr
+
+
+def test_create_session_fail_fast_and_budget_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import colab_dev.colab as colab_mod
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(colab_mod.time, "sleep", lambda s: sleeps.append(s))
+
+    # Non-retryable error (HTTP 412 / precondition failed) fails immediately without sleeping.
+    monkeypatch.setattr(
+        colab_mod,
+        "run_colab",
+        lambda args, **kw: subprocess.CompletedProcess(
+            args=["colab", *args],
+            returncode=1,
+            stdout="",
+            stderr="[colab] Allocation refused (precondition failed).",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="Failed to create Colab session 'colab-l4'"):
+        colab_mod.create_session(parse_target("l4"), wait_seconds=600)
+    assert sleeps == []
+    assert "precondition failed" in capsys.readouterr().err
+
+    # wait_seconds=0 fails on the first 503 without retrying.
+    monkeypatch.setattr(
+        colab_mod,
+        "run_colab",
+        lambda args, **kw: subprocess.CompletedProcess(
+            args=["colab", *args],
+            returncode=1,
+            stdout="",
+            stderr="[colab] Backend returned HTTP 503 while allocating L4.",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="Failed to create Colab session 'colab-l4'"):
+        colab_mod.create_session(parse_target("l4"), wait_seconds=0)
+    assert sleeps == []
+    capsys.readouterr()
+
+    # Exhausting wait budget stops cleanly after deadline.
+    now = [0.0]
+
+    def always_503(args, **kw):
+        now[0] += 30.0
+        return subprocess.CompletedProcess(
+            args=["colab", *args],
+            returncode=1,
+            stdout="",
+            stderr="[colab] Backend returned HTTP 503 while allocating L4.",
+        )
+
+    def advance_sleep(secs: float) -> None:
+        sleeps.append(secs)
+        now[0] += secs
+
+    monkeypatch.setattr(colab_mod, "run_colab", always_503)
+    monkeypatch.setattr(colab_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(colab_mod.time, "sleep", advance_sleep)
+
+    with pytest.raises(RuntimeError, match="Failed to create Colab session 'colab-l4'"):
+        colab_mod.create_session(parse_target("l4"), wait_seconds=70)
+    assert sleeps == [3, 3]
+    assert "HTTP 503" in capsys.readouterr().err

@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from colab_dev.targets import Target
 
+DEFAULT_PROVISION_WAIT_SECONDS = 600
+_RETRY_DELAY_SECONDS = 3
+
 _SESSION_LINE_RE = re.compile(r"^\[([^\]]+)\]\s+(\S+)")
+_TRANSIENT_ERR_RE = re.compile(
+    r"\bHTTP (502|503|504)\b|Service Unavailable|Bad Gateway|Gateway Timeout",
+    re.IGNORECASE,
+)
 _UNAUTH_MARKERS = (
     "To authorize colab-cli",
     "Enter the authorization code",
@@ -48,6 +57,7 @@ def run_colab(
     capture: bool = False,
     check: bool = True,
     non_interactive: bool | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a `colab` CLI subcommand.
 
@@ -56,12 +66,14 @@ def run_colab(
     """
     cmd = [find_colab_bin(), *args]
     detach_stdin = capture if non_interactive is None else non_interactive
+    proc_env = {**os.environ, **env} if env is not None else None
     return subprocess.run(
         cmd,
         text=True,
         stdin=subprocess.DEVNULL if detach_stdin else None,
         capture_output=capture,
         check=check,
+        env=proc_env,
     )
 
 
@@ -163,17 +175,42 @@ def session_exists(session_name: str) -> bool:
     return session_name in list_active_sessions()
 
 
-def create_session(target: Target) -> None:
-    """Provision a new Colab runtime for `target`."""
+def create_session(target: Target, *, wait_seconds: int = DEFAULT_PROVISION_WAIT_SECONDS) -> None:
+    """Provision a new Colab runtime for `target`, retrying transient 502/503/504 errors."""
     print(
         f"[colab-dev] Provisioning {target.session_name} ({target.runtime_type})...",
         file=sys.stderr,
     )
-    res = run_colab(target.new_args(), capture=False, check=False, non_interactive=False)
-    if res.returncode != 0:
-        raise RuntimeError(
-            f"Failed to create Colab session '{target.session_name}' (exit {res.returncode})."
+    started = time.monotonic()
+    deadline = started + max(0, wait_seconds)
+    attempt = 0
+
+    while True:
+        attempt += 1
+        res = run_colab(
+            target.new_args(),
+            capture=True,
+            check=False,
+            env={"COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_RETRY_BACKOFF": "0"},
         )
+        if res.returncode == 0:
+            return
+
+        detail = "\n".join(part.strip() for part in (res.stderr, res.stdout) if part.strip())
+        now = time.monotonic()
+        if not (match := _TRANSIENT_ERR_RE.search(detail)) or now >= deadline:
+            if detail:
+                print(detail, file=sys.stderr)
+            raise RuntimeError(
+                f"Failed to create Colab session '{target.session_name}' (exit {res.returncode})."
+            )
+
+        print(
+            f"[colab-dev] {target.runtime_type} busy ({match.group(0)}); retrying in "
+            f"{_RETRY_DELAY_SECONDS}s (attempt {attempt + 1}, {int(now - started)}s elapsed)...",
+            file=sys.stderr,
+        )
+        time.sleep(_RETRY_DELAY_SECONDS)
 
 
 def stop_session(session_name: str) -> bool:

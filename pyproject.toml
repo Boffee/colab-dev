@@ -21,7 +21,7 @@ classifiers = [
     "Topic :: Software Development",
 ]
 dependencies = [
-    "google-colab-cli>=0.8.0",
+    "google-colab-cli>=0.8.1",
 ]
 
 [project.urls]
