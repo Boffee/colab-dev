@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import json
 import os
 import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from importlib import metadata
 from pathlib import Path
 
 from colab_dev import __version__
@@ -117,6 +120,7 @@ SUBCOMMANDS = frozenset(
         "doctor",
         "skill",
         "ssh-config",
+        "update",
         "clean",
     }
 )
@@ -813,6 +817,83 @@ def _cmd_skill(args: argparse.Namespace) -> int:
     return 0
 
 
+def _detect_update_command() -> tuple[list[str] | None, str]:
+    """Return `(upgrade_argv, label)` for the current `colab-dev` installation."""
+    try:
+        dist = metadata.distribution("colab-dev")
+        direct_raw = dist.read_text("direct_url.json")
+        if direct_raw:
+            direct = json.loads(direct_raw)
+            if isinstance(direct, dict) and direct.get("dir_info", {}).get("editable"):
+                return None, "editable"
+    except (metadata.PackageNotFoundError, ValueError, OSError):
+        pass
+
+    prefix_parts = Path(sys.prefix).parts
+    if "uv" in prefix_parts and "tools" in prefix_parts:
+        uv_idx = prefix_parts.index("uv")
+        if uv_idx + 1 < len(prefix_parts) and prefix_parts[uv_idx + 1] == "tools":
+            if uv_bin := shutil.which("uv"):
+                return [uv_bin, "tool", "upgrade", "colab-dev"], "uv tool"
+            return None, "uv tool (`uv` not found on PATH)"
+
+    if "pipx" in prefix_parts and "venvs" in prefix_parts:
+        pipx_idx = prefix_parts.index("pipx")
+        if pipx_idx + 1 < len(prefix_parts) and prefix_parts[pipx_idx + 1] == "venvs":
+            if pipx_bin := shutil.which("pipx"):
+                return [pipx_bin, "upgrade", "colab-dev"], "pipx"
+            return None, "pipx (`pipx` not found on PATH)"
+
+    if importlib.util.find_spec("pip") is not None:
+        return [sys.executable, "-m", "pip", "install", "--upgrade", "colab-dev"], "pip"
+
+    if uv_bin := shutil.which("uv"):
+        return [uv_bin, "pip", "install", "--python", sys.executable, "--upgrade", "colab-dev"], (
+            "uv pip"
+        )
+    return None, "unknown"
+
+
+def _cmd_update(_args: argparse.Namespace) -> int:
+    cmd, label = _detect_update_command()
+    if cmd is None:
+        if label == "editable":
+            print(
+                f"[colab-dev] Editable/source install detected ({__version__}); "
+                "update via `git pull` instead.",
+                file=sys.stderr,
+            )
+            return 0
+        raise RuntimeError(
+            f"Cannot auto-update this install ({label}). "
+            "Run `uv tool upgrade colab-dev` or `pip install -U colab-dev`."
+        )
+
+    print(f"[colab-dev] Current version: {__version__} (via {label})")
+    res = subprocess.run(cmd, check=False)
+    if res.returncode != 0:
+        return res.returncode
+
+    ver = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from importlib.metadata import version; print(version('colab-dev'))",
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    after = ver.stdout.strip() if ver.returncode == 0 and ver.stdout.strip() else "unknown"
+    if after == __version__:
+        print(f"[colab-dev] Already up to date ({after}).")
+    else:
+        print(f"[colab-dev] Updated: {__version__} -> {after}")
+    if any(p.is_file() for p in AGENT_SKILL_TARGETS.values()):
+        print("[colab-dev] Tip: run `colab-dev skill install` to refresh installed agent skills.")
+    return 0
+
+
 def _cmd_clean(args: argparse.Namespace) -> int:
     wd = cleanup_all_watchdogs()
     socks = cleanup_all_sockets()
@@ -1027,6 +1108,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ssh.add_argument("action", choices=["install", "uninstall", "path"])
     p_ssh.set_defaults(func=_cmd_ssh_config)
+
+    sub.add_parser("update", help="Upgrade colab-dev to the latest release").set_defaults(
+        func=_cmd_update
+    )
 
     p_clean = sub.add_parser("clean", help="Remove local colab-dev config and hooks")
     p_clean.add_argument("--all", action="store_true", help="Also remove installed agent skills")

@@ -777,3 +777,61 @@ def test_ensure_ready_adoption_flows(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(cli_mod, "session_exists", lambda _s: False)
     assert cli_mod._ensure_ready(parse_target("t4"), fresh=True) == (False, True)
     assert events == ["create:colab-t4"]
+
+
+def test_detect_update_command_and_cmd_update(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import json
+    from importlib import metadata
+
+    import colab_dev.cli as cli_mod
+
+    class FakeDist:
+        def __init__(self, editable: bool):
+            self._editable = editable
+
+        def read_text(self, name: str):
+            if name == "direct_url.json" and self._editable:
+                return json.dumps({"dir_info": {"editable": True}})
+            return None
+
+    # Editable checkout refuses to overwrite with PyPI.
+    monkeypatch.setattr(metadata, "distribution", lambda _n: FakeDist(editable=True))
+    assert cli_mod._detect_update_command() == (None, "editable")
+    assert cli_mod._cmd_update(build_parser().parse_args(["update"])) == 0
+    assert "Editable/source install" in capsys.readouterr().err
+
+    # uv tool install uses `uv tool upgrade colab-dev` (matching sys.prefix, not resolved symlink).
+    monkeypatch.setattr(metadata, "distribution", lambda _n: FakeDist(editable=False))
+    monkeypatch.setattr(cli_mod.sys, "prefix", "/Users/dev/.local/share/uv/tools/colab-dev")
+    monkeypatch.setattr(
+        cli_mod.shutil, "which", lambda name: "/opt/bin/uv" if name == "uv" else None
+    )
+    assert cli_mod._detect_update_command() == (
+        ["/opt/bin/uv", "tool", "upgrade", "colab-dev"],
+        "uv tool",
+    )
+
+    # _cmd_update runs upgrade command and reports before/after version.
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        if "-c" in cmd:
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="9.9.9\n", stderr="")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(cli_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli_mod, "AGENT_SKILL_TARGETS", {})
+    assert cli_mod._cmd_update(build_parser().parse_args(["update"])) == 0
+    assert seen_cmds[0] == ["/opt/bin/uv", "tool", "upgrade", "colab-dev"]
+    assert "-> 9.9.9" in capsys.readouterr().out
+
+    # pipx install uses `pipx upgrade colab-dev`.
+    monkeypatch.setattr(cli_mod.sys, "prefix", "/Users/dev/.local/share/pipx/venvs/colab-dev")
+    monkeypatch.setattr(
+        cli_mod.shutil, "which", lambda name: "/opt/bin/pipx" if name == "pipx" else None
+    )
+    assert cli_mod._detect_update_command() == (["/opt/bin/pipx", "upgrade", "colab-dev"], "pipx")
