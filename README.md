@@ -37,8 +37,9 @@ colab-dev shell t4
 # Download files created on Colab back to your laptop
 colab-dev pull t4 outputs/metrics.json
 
-# See running runtimes & compute balance, or stop them
+# See running runtimes, queue & compute balance, or cancel/stop them
 colab-dev ls
+colab-dev cancel t4              # cancel running job (or pass JOB_ID / --all)
 colab-dev stop t4
 colab-dev stop --all
 ```
@@ -58,6 +59,10 @@ colab-dev t4 --timeout 10m python script.py
 
 # Pass env vars, extra folders, or pull a file when done
 colab-dev t4 --env HF_TOKEN=hf_xxx --add ../shared-lib --pull out/result.json python eval.py
+
+# Bypass the FIFO queue for quick read-only checks, or cap wait time
+colab-dev t4 --no-queue --no-sync --no-env nvidia-smi
+colab-dev t4 --queue-wait 5m pytest
 ```
 
 ### Save settings on a runtime
@@ -93,7 +98,8 @@ colab-dev skill install
 - **Fast (~150ms):** Reuses one connection and only uploads changed files (respecting `.gitignore`).
 - **One-way sync:** Your laptop is always the source of truth (`local -> /content/work/<repo>`). Use `colab-dev pull` to copy remote outputs back.
 - **Auto Python env:** Installs `pyproject.toml` / `requirements.txt` once and only re-runs when dependencies change (`--no-env` to skip, `--reinstall` to force).
-- **Safe concurrency:** You can run multiple `colab-dev t4 ...` commands at the same time on the same GPU.
+- **Safe concurrency:** Commands targeting the same runtime automatically serialize in a VM-owned FIFO queue (across agents and machines), protecting file sync, `.venv`, GPU runs, and `--pull` outputs. Use `colab-dev ls` to view the queue, `colab-dev cancel` to stop a queued/running job, or `--no-queue` to bypass for quick probes.
+- **Reuses browser runtimes:** Automatically adopts matching untracked runtimes instead of spinning up duplicates (`--fresh` to recreate; fails if the queue is busy unless `--no-queue`).
 - **Handles busy GPUs:** Automatically retries transient `502`/`503`/`504` allocation errors with a short flat pause and live progress up to `--wait` (default `10m`, `0` to fail fast).
 - **Clean & reversible:** Never edits `~/.ssh/config` unless you opt in (`colab-dev ssh-config install`).
 

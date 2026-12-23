@@ -7,6 +7,8 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from colab_dev import __version__
@@ -39,6 +41,15 @@ from colab_dev.config import (
     parse_sync_spec,
     remove_session_sync,
     save_session_config,
+)
+from colab_dev.queue import (
+    JobCanceledError,
+    QueueSlot,
+    acquire_queue_slot,
+    cancel_remote_jobs,
+    format_queue_summary,
+    list_remote_queue,
+    wrap_exec_command,
 )
 from colab_dev.skill import (
     AGENT_SKILL_TARGETS,
@@ -99,6 +110,7 @@ SUBCOMMANDS = frozenset(
         "pull",
         "config",
         "ls",
+        "cancel",
         "stop",
         "setup",
         "login",
@@ -109,10 +121,10 @@ SUBCOMMANDS = frozenset(
     }
 )
 _RUN_VALUE_FLAGS = frozenset(
-    {"--add", "--uv-args", "--idle", "--wait", "--timeout", "--env", "--pull"}
+    {"--add", "--uv-args", "--idle", "--wait", "--queue-wait", "--timeout", "--env", "--pull"}
 )
 _RUN_BOOL_FLAGS = frozenset(
-    {"--std-mem", "--fresh", "--no-sync", "--no-env", "--reinstall", "--raw"}
+    {"--std-mem", "--fresh", "--no-sync", "--no-env", "--reinstall", "--raw", "--no-queue"}
 )
 
 
@@ -224,12 +236,12 @@ def _pull_artifact(
         raise RuntimeError(f"Failed to pull {src} from {session_name} (exit {res.returncode}).")
 
 
-def _prepare_sync_and_env(
+def _ensure_session_ready(
     target: Target,
     ws: WorkspaceInfo,
     args: argparse.Namespace,
-) -> tuple[bool, list[SyncSpec], dict[str, str]]:
-    """Provision/reconnect runtime, apply merged settings, and sync files + Python env."""
+) -> tuple[bool, list[SyncSpec], dict[str, str], list[str] | None]:
+    """Ensure the runtime is ready under a local prepare lock (without syncing files yet)."""
     proj_cfg = load_project_config(ws.local_root)
     cli_syncs = [parse_sync_spec(raw) for raw in (args.add or [])]
     cli_env = parse_env_pairs(getattr(args, "env", None))
@@ -240,8 +252,6 @@ def _prepare_sync_and_env(
         else (list(proj_cfg.uv_args) if proj_cfg.uv_args else None)
     )
 
-    # Serialize provisioning, settings updates, file sync, and env sync per session.
-    # Released immediately before the remote command itself runs.
     with file_lock(f"prepare-{target.session_name}"):
         sess_cfg = load_session_config(target.session_name)
         extra_syncs = merge_sync_specs(
@@ -262,6 +272,16 @@ def _prepare_sync_and_env(
             if (fallback := sess_cfg.idle or proj_cfg.idle) is not None:
                 explicit_idle = parse_duration_seconds(fallback)
 
+        if args.fresh and not args.no_queue:
+            is_up = check_control_master(target.session_name) or session_exists(target.session_name)
+            if is_up and (qinfo := list_remote_queue(target.session_name)) is not None and qinfo[0]:
+                summary = format_queue_summary(qinfo[0], qinfo[1])
+                raise RuntimeError(
+                    f"Runtime '{target.session_name}' has active queue job(s) ({summary}). "
+                    f"Wait, run `colab-dev cancel {target.runtime_type} --all`, "
+                    "or pass `--no-queue` to force recreate."
+                )
+
         reused, created = _ensure_ready(target, fresh=args.fresh, wait_seconds=wait_s)
         if explicit_idle is not None:
             configure_watchdog(target.session_name, explicit_idle)
@@ -279,19 +299,126 @@ def _prepare_sync_and_env(
                 file=sys.stderr,
             )
 
-        if not args.no_sync:
-            sync_workspace(target.session_name, ws, reuse_mux=reused)
-            for spec in extra_syncs:
-                sync_extra(target.session_name, spec, reuse_mux=reused)
-        if not args.no_env:
-            ensure_remote_env(
+    return reused, extra_syncs, merged_env, uv_args
+
+
+def _sync_workspace_and_env(
+    target: Target,
+    ws: WorkspaceInfo,
+    args: argparse.Namespace,
+    extra_syncs: list[SyncSpec],
+    uv_args: list[str] | None,
+    *,
+    reuse_mux: bool,
+    verify_env_stamp: bool = False,
+    slot: QueueSlot | None = None,
+) -> None:
+    if not args.no_sync:
+        sync_workspace(target.session_name, ws, reuse_mux=reuse_mux)
+        for spec in extra_syncs:
+            if slot is not None:
+                slot.check_canceled()
+            sync_extra(target.session_name, spec, reuse_mux=reuse_mux)
+    if not args.no_env:
+        if slot is not None:
+            slot.check_canceled()
+        ensure_remote_env(
+            target.session_name,
+            ws,
+            force=args.reinstall,
+            reuse_mux=reuse_mux and not verify_env_stamp,
+            uv_sync_extra_args=uv_args,
+        )
+
+
+@contextmanager
+def _session_turn(
+    target: Target,
+    ws: WorkspaceInfo,
+    args: argparse.Namespace,
+    cmd_label: list[str],
+) -> Iterator[tuple[list[SyncSpec], dict[str, str], QueueSlot | None]]:
+    """Ensure ready, acquire queue slot (or local prepare lock with --no-queue), and sync."""
+    queue_wait_s = parse_duration_seconds(args.queue_wait) if args.queue_wait is not None else None
+    reused, extras, merged_env, uv_args = _ensure_session_ready(target, ws, args)
+    if args.no_queue:
+        with file_lock(f"prepare-{target.session_name}"):
+            _sync_workspace_and_env(target, ws, args, extras, uv_args, reuse_mux=reused)
+        yield extras, merged_env, None
+        return
+    with acquire_queue_slot(
+        target.session_name,
+        cmd_label,
+        queue_wait_seconds=queue_wait_s,
+        reuse_mux=reused,
+    ) as slot:
+        # Keep cached remote dir/rsync checks on warm mux, but always re-check the
+        # remote env stamp in case another machine changed `.venv` on this VM.
+        _sync_workspace_and_env(
+            target,
+            ws,
+            args,
+            extras,
+            uv_args,
+            reuse_mux=reused,
+            verify_env_stamp=True,
+            slot=slot,
+        )
+        yield extras, merged_env, slot
+
+
+def _execute_remote_job(
+    target: Target,
+    ws: WorkspaceInfo,
+    args: argparse.Namespace,
+    cmd: list[str],
+    merged_env: dict[str, str],
+    timeout_s: int | None,
+    *,
+    slot: QueueSlot | None = None,
+) -> int:
+    if slot is not None:
+        slot.check_canceled()
+    remote_cmd = build_remote_exec_command(
+        ws,
+        cmd,
+        env_vars=merged_env,
+        use_venv=not args.raw,
+        timeout_seconds=timeout_s,
+    )
+    if slot is None:
+        try:
+            exit_code = run_remote(
                 target.session_name,
-                ws,
-                force=args.reinstall,
-                reuse_mux=reused,
-                uv_sync_extra_args=uv_args,
-            )
-    return reused, extra_syncs, merged_env
+                remote_cmd,
+                timeout=float(timeout_s + 15) if timeout_s else None,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            exit_code = 124
+    else:
+        wrapped = wrap_exec_command(slot.ticket_id, remote_cmd)
+        with slot.running_remote():
+            try:
+                exit_code = run_remote(
+                    target.session_name,
+                    wrapped,
+                    timeout=float(timeout_s + 15) if timeout_s else None,
+                ).returncode
+                if exit_code == 255:
+                    slot.keep_if_pid_alive = True
+            except subprocess.TimeoutExpired:
+                exit_code = 124
+                try:
+                    cancel_remote_jobs(target.session_name, slot.ticket_id)
+                except Exception:
+                    slot.keep_if_pid_alive = True
+        if exit_code in (130, 137, 143):
+            slot.check_remote_canceled()
+        else:
+            slot.check_canceled()
+    for path in args.pull:
+        _pull_artifact(target.session_name, ws.remote_root, path)
+    return exit_code
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -310,34 +437,29 @@ def _cmd_run(args: argparse.Namespace) -> int:
     timeout_s = parse_duration_seconds(args.timeout) if args.timeout else None
     ws = detect_workspace()
 
-    with track_command(target.session_name):
-        _, _, merged_env = _prepare_sync_and_env(target, ws, args)
-        remote_cmd = build_remote_exec_command(
-            ws,
-            cmd,
-            env_vars=merged_env,
-            use_venv=not args.raw,
-            timeout_seconds=timeout_s,
-        )
-        try:
-            res = run_remote(
-                target.session_name,
-                remote_cmd,
-                timeout=float(timeout_s + 15) if timeout_s else None,
-            )
-            exit_code = res.returncode
-        except subprocess.TimeoutExpired:
-            exit_code = 124
-        for path in args.pull:
-            _pull_artifact(target.session_name, ws.remote_root, path)
-    return exit_code
+    with (
+        track_command(target.session_name),
+        _session_turn(target, ws, args, cmd) as (
+            _,
+            merged_env,
+            slot,
+        ),
+    ):
+        return _execute_remote_job(target, ws, args, cmd, merged_env, timeout_s, slot=slot)
 
 
 def _cmd_push(args: argparse.Namespace) -> int:
     target = parse_target(args.target, std_mem=args.std_mem)
     ws = detect_workspace()
-    with track_command(target.session_name):
-        _, extras, _ = _prepare_sync_and_env(target, ws, args)
+    with (
+        track_command(target.session_name),
+        _session_turn(target, ws, args, ["push"]) as (
+            extras,
+            _,
+            _,
+        ),
+    ):
+        pass
     print(f"[colab-dev] Synced {ws.local_root} -> {target.session_name}:{ws.remote_root}")
     for spec in extras:
         print(f"[colab-dev] Synced {spec.format_short()}")
@@ -363,7 +485,17 @@ def _cmd_shell(args: argparse.Namespace) -> int:
     target = parse_target(args.target, std_mem=args.std_mem)
     ws = detect_workspace()
     with track_command(target.session_name):
-        _, _, merged_env = _prepare_sync_and_env(target, ws, args)
+        reused, extras, merged_env, uv_args = _ensure_session_ready(target, ws, args)
+        if not args.no_queue and (qinfo := list_remote_queue(target.session_name)) is not None:
+            if qinfo[0]:
+                summary = format_queue_summary(qinfo[0], qinfo[1])
+                print(
+                    f"[colab-dev] Note: queue on {target.session_name} is busy ({summary}); "
+                    "opening shell without waiting.",
+                    file=sys.stderr,
+                )
+        with file_lock(f"prepare-{target.session_name}"):
+            _sync_workspace_and_env(target, ws, args, extras, uv_args, reuse_mux=reused)
         remote_cmd = build_remote_exec_command(
             ws, ["bash", "-l"], env_vars=merged_env, use_venv=True
         )
@@ -479,6 +611,9 @@ def _cmd_ls(_args: argparse.Namespace) -> int:
             parts.append(f"extra_paths={len(cfg.syncs)}")
         if cfg.env:
             parts.append(f"env={','.join(sorted(cfg.env))}")
+        if (qinfo := list_remote_queue(s)) is not None and qinfo[0]:
+            if qsum := format_queue_summary(qinfo[0], qinfo[1]):
+                parts.append(qsum)
         print(f"  {s}: {' | '.join(parts)}")
         for spec in cfg.syncs:
             print(f"    + {spec.format_short()}")
@@ -486,6 +621,24 @@ def _cmd_ls(_args: argparse.Namespace) -> int:
     usage = run_colab(["usage"], capture=True, check=False)
     if usage.returncode == 0 and usage.stdout.strip():
         print("\n" + usage.stdout.strip())
+    return 0
+
+
+def _cmd_cancel(args: argparse.Namespace) -> int:
+    if args.all and args.job_id is not None:
+        print("[colab-dev] Cannot pass both a job ID and `--all`.", file=sys.stderr)
+        return 2
+    session = parse_target(args.target).session_name
+    ensure_ssh_config()
+    if not check_control_master(session) and not session_exists(session):
+        raise RuntimeError(f"Runtime '{session}' is not running.")
+    canceled = cancel_remote_jobs(session, job_id=args.job_id, all_jobs=args.all)
+    if not canceled:
+        target_desc = f"job #{args.job_id}" if args.job_id is not None else "active job(s)"
+        print(f"[colab-dev] No matching {target_desc} on {session}.")
+        return 1 if args.job_id is not None else 0
+    for item in canceled:
+        print(f"[colab-dev] Canceled #{item['id']} on {session} ({item.get('cmd') or 'job'})")
     return 0
 
 
@@ -707,6 +860,16 @@ def _add_runtime_flags(p: argparse.ArgumentParser, *, include_exec_flags: bool =
         default="10m",
         help="Max time to retry provisioning on 503/busy (default: 10m, 0 to fail fast)",
     )
+    p.add_argument(
+        "--no-queue",
+        action="store_true",
+        help="Bypass the runtime FIFO queue and run immediately",
+    )
+    p.add_argument(
+        "--queue-wait",
+        default=None,
+        help="Max time to wait in the runtime queue (e.g. 5m, 0 to fail fast)",
+    )
     if include_exec_flags:
         p.add_argument(
             "--raw", action="store_true", help="Do not prepend remote `.venv/bin` to PATH"
@@ -742,7 +905,8 @@ def build_parser() -> argparse.ArgumentParser:
         "  colab-dev config t4 --add ../sibling-repo      Persist an extra repo on t4\n"
         "  colab-dev config t4 --idle 45m --env K=V       Persist auto-stop & env vars on t4\n"
         "  colab-dev pull t4 outputs/report.json          Copy a remote file back locally\n"
-        "  colab-dev ls                                   View runtimes & compute balance\n"
+        "  colab-dev ls                                   View runtimes, queue & balance\n"
+        "  colab-dev cancel t4 [JOB_ID]                   Cancel running/queued job\n"
         "  colab-dev stop t4                              Stop runtime & clear session config\n"
         "\n"
         "Notes:\n"
@@ -811,6 +975,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("ls", help="Show active runtimes, settings, and compute balance").set_defaults(
         func=_cmd_ls
     )
+
+    p_cancel = sub.add_parser("cancel", help="Cancel a queued or running job on a runtime")
+    p_cancel.add_argument("target", help="Running runtime target (e.g. t4, a100:2)")
+    p_cancel.add_argument(
+        "job_id",
+        nargs="?",
+        type=int,
+        default=None,
+        help="Job ID to cancel (default: currently running job)",
+    )
+    p_cancel.add_argument(
+        "--all", action="store_true", help="Cancel all running and queued jobs on this runtime"
+    )
+    p_cancel.set_defaults(func=_cmd_cancel)
 
     p_stop = sub.add_parser("stop", help="Stop Colab runtime(s) and clear session settings")
     p_stop.add_argument("targets", nargs="*", help="Target(s) to stop (e.g. t4, a100:2)")
@@ -931,6 +1109,9 @@ def main(argv: list[str] | None = None) -> None:
     try:
         code = args.func(args)
     except KeyboardInterrupt:
+        code = 130
+    except JobCanceledError as exc:
+        print(f"[colab-dev] {exc}", file=sys.stderr)
         code = 130
     except Exception as exc:
         print(f"[colab-dev] Error: {exc}", file=sys.stderr)

@@ -35,11 +35,15 @@ colab-dev config t4 --remove sibling-repo --unset-env CUDA_LAUNCH_BLOCKING
 colab-dev t4 --add ../sibling-repo --env LOG_LEVEL=debug --pull outputs/report.json python eval.py
 colab-dev pull t4 outputs/report.json
 
-# Fast status/GPU check without re-syncing files or env
-colab-dev t4 --no-sync --no-env nvidia-smi
+# Fast status/GPU check without waiting in the queue or re-syncing files/env
+colab-dev t4 --no-queue --no-sync --no-env nvidia-smi
 
-# Inspect active runtimes & compute balance, or stop runtimes
+# Cap how long to wait behind other queued jobs (0 to fail fast)
+colab-dev a100 --queue-wait 5m pytest tests/
+
+# Inspect active runtimes, live FIFO queue & compute balance, or cancel/stop jobs
 colab-dev ls
+colab-dev cancel t4              # cancel running job (or `cancel t4 <id>` / `--all`)
 colab-dev stop t4
 colab-dev stop --all
 ```
@@ -49,5 +53,6 @@ colab-dev stop --all
 2. **Never run `colab-dev shell` interactively** from a non-TTY agent tool call — always pass an explicit command (`colab-dev t4 <cmd>`).
 3. **Pass `--timeout <duration>`** (e.g., `--timeout 10m`) when running code that could hang or deadlock.
 4. **Set `--idle <duration>`** (e.g., `colab-dev config a100 --idle 30m`) on expensive GPUs so idle VMs auto-stop cleanly without killing active jobs.
-5. **Use `--no-sync --no-env`** for quick remote inspection commands (`nvidia-smi`, `df -h`, checking logs).
-6. **If a runtime dies or gets wedged**, pass `--fresh` once or run `colab-dev stop <target>` and re-run.
+5. **Use `--no-queue --no-sync --no-env`** for quick read-only remote inspection commands (`nvidia-smi`, `df -h`, checking logs).
+6. **Concurrent commands serialize automatically** via a VM-owned FIFO queue (covering sync, `.venv`, execution, and `--pull`), so multiple agents can share one runtime without coordinating. `--timeout` counts execution time only (not queue wait); `--fresh` refuses to recreate while the queue is busy unless `--no-queue` is passed.
+7. **If a runtime dies or gets wedged**, run `colab-dev cancel <target>` to kill a stuck job, or pass `--fresh` / run `colab-dev stop <target>` and re-run.

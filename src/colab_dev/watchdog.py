@@ -137,23 +137,27 @@ def configure_watchdog(session_name: str, idle_seconds: int) -> None:
 
 
 def _remote_is_busy(session_name: str) -> bool:
-    """Check for running GPU compute apps or interactive remote SSH PTYs."""
+    """Check for queued/running colab-dev jobs, GPU compute apps, or interactive SSH PTYs."""
     probe = (
+        "q=0; "
+        "if [ -f /content/.colab-dev/queue.py ]; then "
+        "q=$(python3 /content/.colab-dev/queue.py count 2>/dev/null || echo 0); "
+        "fi; "
         "gpu=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null "
         "| grep -c '[0-9]' || true); "
         "pts=$(who 2>/dev/null | grep -c 'pts/' || true); "
-        'echo "$gpu:$pts"'
+        'echo "$q:$gpu:$pts"'
     )
     try:
         res = run_remote(session_name, probe, capture=True, timeout=15.0)
     except Exception:
         return False
     lines = res.stdout.strip().splitlines() if res.returncode == 0 else []
-    if not lines or ":" not in lines[-1]:
+    if not lines or lines[-1].count(":") < 2:
         return False
     try:
-        gpu_n, pts_n = (int(x) for x in lines[-1].split(":", 1))
-        return gpu_n > 0 or pts_n > 0
+        q_n, gpu_n, pts_n = (int(x) for x in lines[-1].split(":", 2))
+        return q_n > 0 or gpu_n > 0 or pts_n > 0
     except ValueError:
         return False
 
