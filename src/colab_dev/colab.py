@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import re
 import shutil
@@ -10,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from colab_dev.targets import Target
+from colab_dev.targets import SINGLE_SHAPE_TYPES, Target
 
 DEFAULT_PROVISION_WAIT_SECONDS = 600
 _RETRY_DELAY_SECONDS = 3
@@ -146,20 +148,29 @@ def ensure_colab_auth(*, allow_interactive: bool = True) -> bool:
     raise RuntimeError(f"Colab authentication check failed (exit {res.returncode}): {detail}")
 
 
-def parse_session_names(stdout: str) -> list[str]:
-    """Extract named sessions from `colab sessions` output."""
+def _parse_session_entries(stdout: str) -> tuple[list[str], bool]:
+    """Return (named_sessions, has_untracked) parsed from `colab sessions` output."""
     names: list[str] = []
+    has_untracked = False
     for line in stdout.splitlines():
         m = _SESSION_LINE_RE.match(line.strip())
         if m:
             name = m.group(1)
-            if name != "?":
+            if name == "?":
+                has_untracked = True
+            else:
                 names.append(name)
+    return names, has_untracked
+
+
+def parse_session_names(stdout: str) -> list[str]:
+    """Extract named sessions from `colab sessions` output."""
+    names, _ = _parse_session_entries(stdout)
     return names
 
 
-def list_active_sessions() -> list[str]:
-    """Return names of active server-side Colab sessions (excluding unnamed '?' orphans)."""
+def list_sessions_state() -> tuple[list[str], bool]:
+    """Return (named_sessions, has_untracked) from `colab sessions`."""
     res = run_colab(["sessions"], capture=True, check=False)
     if res.returncode != 0 and is_unauthenticated_output(res.stdout, res.stderr):
         ensure_colab_auth(allow_interactive=True)
@@ -167,7 +178,13 @@ def list_active_sessions() -> list[str]:
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or "").strip()
         raise RuntimeError(f"`colab sessions` failed (exit {res.returncode}): {detail}")
-    return parse_session_names(res.stdout)
+    return _parse_session_entries(res.stdout)
+
+
+def list_active_sessions() -> list[str]:
+    """Return names of active server-side Colab sessions (excluding unnamed '?' orphans)."""
+    names, _ = list_sessions_state()
+    return names
 
 
 def session_exists(session_name: str) -> bool:
@@ -217,3 +234,111 @@ def stop_session(session_name: str) -> bool:
     """Stop a Colab session; returns True if the command succeeded."""
     res = run_colab(["stop", "-s", session_name], capture=False, check=False)
     return res.returncode == 0
+
+
+def _desired_accelerator_and_shape(target: Target) -> tuple[str, str]:
+    acc = "NONE" if target.runtime_type == "cpu" else target.runtime_type.upper()
+    shape = (
+        "HIGH_RAM"
+        if (target.high_mem and target.runtime_type not in SINGLE_SHAPE_TYPES)
+        else "STANDARD"
+    )
+    return acc, shape
+
+
+def _shape_label(machine_shape: str) -> str:
+    return "High-RAM" if machine_shape == "HIGH_RAM" else "Standard"
+
+
+def adopt_matching_session(target: Target) -> str | None:
+    """Adopt an existing untracked server-side runtime (e.g. browser-created) for `target`.
+
+    Uses `google-colab-cli`'s `StateStore` / `Client` so `colab ssh` and token refresh
+    work seamlessly. Returns the adopted endpoint ID, or None if no untracked match exists.
+    """
+    try:
+        from colab_cli.common import state as colab_state
+        from colab_cli.state import SessionState
+    except ImportError:
+        return None
+
+    pub_env = os.environ.get("COLAB_CLI_PUBLIC_API")
+    if pub_env is not None:
+        val = pub_env.strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            colab_state.use_public_api = True
+        elif val in ("0", "false", "no", "off"):
+            colab_state.use_public_api = False
+
+    # Never block on an in-process OAuth prompt or leak colab-cli output to stdout.
+    diag = io.StringIO()
+    old_stdin = sys.stdin
+    try:
+        sys.stdin = io.StringIO("")
+        with contextlib.redirect_stdout(diag), contextlib.redirect_stderr(diag):
+            tracked_endpoints = {s.endpoint for s in colab_state.store.list().values()}
+            assignments = colab_state.client.list_assignments()
+    except (Exception, SystemExit) as exc:
+        if isinstance(exc, EOFError):
+            reason = "colab-cli is not authenticated in-process"
+        elif isinstance(exc, SystemExit):
+            reason = diag.getvalue().strip() or f"colab-cli exited ({exc.code})"
+        else:
+            reason = str(exc).strip() or type(exc).__name__
+        print(f"[colab-dev] Skipping runtime adoption: {reason}", file=sys.stderr)
+        return None
+    finally:
+        sys.stdin = old_stdin
+
+    desired_acc, desired_shape = _desired_accelerator_and_shape(target)
+
+    untracked = [
+        a
+        for a in assignments
+        if a.endpoint not in tracked_endpoints and a.accelerator.value == desired_acc
+    ]
+    if not untracked:
+        return None
+
+    chosen = next(
+        (a for a in untracked if a.machine_shape.name == desired_shape),
+        untracked[0],
+    )
+    proxy = chosen.runtime_proxy_info
+    adopted = SessionState(
+        name=target.session_name,
+        token=proxy.token,
+        url=proxy.url,
+        endpoint=chosen.endpoint,
+        token_expires_at=proxy.expires_at(),
+        variant=chosen.variant.name,
+        accelerator=chosen.accelerator.value,
+        machine_shape=chosen.machine_shape.name,
+    )
+    colab_state.store.add(adopted)
+    hw_lbl = "CPU" if chosen.accelerator.value == "NONE" else chosen.accelerator.value
+    shape_lbl = _shape_label(chosen.machine_shape.name)
+    mismatch = (
+        f" (requested {_shape_label(desired_shape)})"
+        if chosen.machine_shape.name != desired_shape
+        else ""
+    )
+    print(
+        f"[colab-dev] Adopted existing {hw_lbl} {shape_lbl} runtime{mismatch} "
+        f"({chosen.endpoint}) as {target.session_name}",
+        file=sys.stderr,
+    )
+    return chosen.endpoint
+
+
+def forget_local_session(session_name: str) -> None:
+    """Remove a session from `colab-cli`'s local store without stopping the remote VM."""
+    try:
+        from colab_cli.state import StateStore
+
+        StateStore().remove(session_name)
+    except Exception as exc:
+        print(
+            f"[colab-dev] Warning: could not detach local session '{session_name}': {exc}",
+            file=sys.stderr,
+        )

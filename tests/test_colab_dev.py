@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -604,3 +607,173 @@ def test_create_session_fail_fast_and_budget_exhausted(
         colab_mod.create_session(parse_target("l4"), wait_seconds=70)
     assert sleeps == [3, 3]
     assert "HTTP 503" in capsys.readouterr().err
+
+
+def test_parse_session_entries_detects_untracked():
+    import colab_dev.colab as colab_mod
+
+    out = (
+        "[colab-t4] ep-t4 | Hardware: T4 | Shape: High-RAM | Variant: GPU\n"
+        "[?] ep-a100 | Hardware: A100 | Shape: Standard | Variant: GPU\n"
+    )
+    assert colab_mod.parse_session_names(out) == ["colab-t4"]
+    assert colab_mod._parse_session_entries(out) == (["colab-t4"], True)
+    assert colab_mod._parse_session_entries("[colab-t4] ep-t4 | Hardware: T4\n") == (
+        ["colab-t4"],
+        False,
+    )
+
+
+def _mk_fake_assignment(ep: str, acc: str, shape: str, variant: str = "GPU") -> SimpleNamespace:
+    return SimpleNamespace(
+        endpoint=ep,
+        accelerator=SimpleNamespace(value=acc),
+        machine_shape=SimpleNamespace(name=shape),
+        variant=SimpleNamespace(name=variant),
+        runtime_proxy_info=SimpleNamespace(
+            token=f"tok-{ep}",
+            url=f"https://{ep}.example",
+            expires_at=lambda: datetime(2030, 1, 1, tzinfo=UTC),
+        ),
+    )
+
+
+def test_adopt_matching_session_picks_untracked_shape_match(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import colab_cli.common as colab_common
+
+    import colab_dev.colab as colab_mod
+
+    added: list[Any] = []
+    fake_sessions = {"colab-t4": SimpleNamespace(endpoint="ep-t4")}
+    fake_assignments = [
+        _mk_fake_assignment("ep-t4", "T4", "STANDARD"),
+        _mk_fake_assignment("ep-a100-std", "A100", "STANDARD"),
+        _mk_fake_assignment("ep-a100-hm", "A100", "HIGH_RAM"),
+        _mk_fake_assignment("ep-cpu", "NONE", "STANDARD", variant="DEFAULT"),
+        _mk_fake_assignment("ep-v6e1", "V6E1", "STANDARD", variant="TPU"),
+    ]
+
+    class FakeStore:
+        def list(self):
+            return fake_sessions
+
+        def add(self, s):
+            added.append(s)
+
+    fake_state = SimpleNamespace(
+        use_public_api=None,
+        store=FakeStore(),
+        client=SimpleNamespace(list_assignments=lambda: fake_assignments),
+    )
+    monkeypatch.setattr(colab_common, "state", fake_state)
+    monkeypatch.setenv("COLAB_CLI_PUBLIC_API", "1")
+
+    ep = colab_mod.adopt_matching_session(parse_target("a100"))
+    assert ep == "ep-a100-hm"
+    assert fake_state.use_public_api is True
+    assert len(added) == 1
+    assert added[0].name == "colab-a100"
+    assert added[0].endpoint == "ep-a100-hm"
+    assert "Adopted existing A100 High-RAM runtime (ep-a100-hm)" in capsys.readouterr().err
+
+    # --std-mem prefers STANDARD over HIGH_RAM.
+    assert colab_mod.adopt_matching_session(parse_target("a100", std_mem=True)) == "ep-a100-std"
+    capsys.readouterr()
+
+    # CPU maps to NONE and TPUs map to uppercase accelerator values.
+    assert colab_mod.adopt_matching_session(parse_target("cpu")) == "ep-cpu"
+    assert "requested High-RAM" in capsys.readouterr().err
+    assert colab_mod.adopt_matching_session(parse_target("v6e1")) == "ep-v6e1"
+    capsys.readouterr()
+
+    # Already-tracked T4 and absent hardware should NOT be adopted.
+    assert colab_mod.adopt_matching_session(parse_target("t4")) is None
+    assert colab_mod.adopt_matching_session(parse_target("l4")) is None
+
+
+def test_adopt_matching_session_never_blocks_on_oauth_input(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    import sys
+
+    import colab_cli.common as colab_common
+
+    import colab_dev.colab as colab_mod
+
+    def prompt_and_list():
+        print("noisy stdout from colab-cli")
+        input("Enter the authorization code: ")
+        return []
+
+    fake_state = SimpleNamespace(
+        use_public_api=None,
+        store=SimpleNamespace(list=lambda: {}, add=lambda _s: None),
+        client=SimpleNamespace(list_assignments=prompt_and_list),
+    )
+    monkeypatch.setattr(colab_common, "state", fake_state)
+    monkeypatch.delenv("COLAB_CLI_PUBLIC_API", raising=False)
+
+    orig_stdin = sys.stdin
+    assert colab_mod.adopt_matching_session(parse_target("t4")) is None
+    assert sys.stdin is orig_stdin
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "not authenticated in-process" in captured.err
+
+
+def test_ensure_ready_adoption_flows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import colab_dev.cli as cli_mod
+
+    key = tmp_path / "id_ed25519"
+    key.write_text("dummy\n")
+    monkeypatch.setattr(cli_mod, "_maybe_create_ssh_key", lambda: key)
+    monkeypatch.setattr(cli_mod, "ensure_ssh_config", lambda: tmp_path / "ssh_config")
+    monkeypatch.setattr(cli_mod, "check_control_master", lambda _s: False)
+    monkeypatch.setattr(cli_mod, "invalidate_session_cache", lambda _s: None)
+    monkeypatch.setattr(cli_mod, "close_control_master", lambda _s: None)
+    monkeypatch.setattr(cli_mod, "cancel_watchdog", lambda _s: None)
+
+    events: list[str] = []
+    monkeypatch.setattr(cli_mod, "stop_session", lambda s: events.append(f"stop:{s}") or True)
+    monkeypatch.setattr(cli_mod, "forget_local_session", lambda s: events.append(f"forget:{s}"))
+    monkeypatch.setattr(
+        cli_mod,
+        "create_session",
+        lambda t, wait_seconds=0: events.append(f"create:{t.session_name}"),
+    )
+
+    # No untracked sessions -> skip adoption entirely and provision directly.
+    monkeypatch.setattr(cli_mod, "list_sessions_state", lambda: ([], False))
+    monkeypatch.setattr(
+        cli_mod, "adopt_matching_session", lambda t: events.append(f"adopt:{t.session_name}")
+    )
+    assert cli_mod._ensure_ready(parse_target("t4")) == (False, True)
+    assert events == ["create:colab-t4"]
+
+    # Untracked session adopted and accepts SSH -> reuse without create or stop.
+    events.clear()
+    monkeypatch.setattr(cli_mod, "list_sessions_state", lambda: ([], True))
+    monkeypatch.setattr(
+        cli_mod,
+        "adopt_matching_session",
+        lambda t: (events.append(f"adopt:{t.session_name}"), "ep-1")[1],
+    )
+    monkeypatch.setattr(cli_mod, "probe_ssh", lambda _s: True)
+    assert cli_mod._ensure_ready(parse_target("t4")) == (False, False)
+    assert events == ["adopt:colab-t4"]
+
+    # Adopted session rejects SSH twice -> detach without stopping, then provision.
+    events.clear()
+    monkeypatch.setattr(cli_mod, "probe_ssh", lambda _s: False)
+    assert cli_mod._ensure_ready(parse_target("t4")) == (False, True)
+    assert events == ["adopt:colab-t4", "forget:colab-t4", "create:colab-t4"]
+
+    # --fresh skips adoption completely.
+    events.clear()
+    monkeypatch.setattr(cli_mod, "session_exists", lambda _s: False)
+    assert cli_mod._ensure_ready(parse_target("t4"), fresh=True) == (False, True)
+    assert events == ["create:colab-t4"]

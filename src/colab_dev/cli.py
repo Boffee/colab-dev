@@ -12,13 +12,16 @@ from pathlib import Path
 from colab_dev import __version__
 from colab_dev.colab import (
     DEFAULT_PROVISION_WAIT_SECONDS,
+    adopt_matching_session,
     create_session,
     ensure_colab_auth,
     find_colab_bin,
+    forget_local_session,
     interactive_login,
     is_interactive_tty,
     is_unauthenticated_output,
     list_active_sessions,
+    list_sessions_state,
     parse_session_names,
     run_colab,
     session_exists,
@@ -150,6 +153,14 @@ def _teardown_session(session_name: str) -> bool:
     return stop_session(session_name)
 
 
+def _probe_with_reconnect(session: str) -> bool:
+    """Probe SSH, retrying once after closing any stale ControlMaster socket."""
+    if probe_ssh(session):
+        return True
+    close_control_master(session)
+    return probe_ssh(session)
+
+
 def _ensure_ready(
     target: Target,
     *,
@@ -174,16 +185,24 @@ def _ensure_ready(
         return True, False
 
     invalidate_session_cache(session)
-    if session_exists(session):
-        if probe_ssh(session):
-            return False, False
-        close_control_master(session)
-        if probe_ssh(session):
+    named_sessions, has_untracked = list_sessions_state()
+    if session in named_sessions:
+        if _probe_with_reconnect(session):
             return False, False
         print(f"[colab-dev] Runtime '{session}' became unreachable; recreating...", file=sys.stderr)
         stop_session(session)
 
     close_control_master(session)
+    if has_untracked and adopt_matching_session(target) is not None:
+        if _probe_with_reconnect(session):
+            return False, False
+        print(
+            f"[colab-dev] Adopted runtime '{session}' did not accept SSH; "
+            "detaching without stopping it...",
+            file=sys.stderr,
+        )
+        forget_local_session(session)
+
     create_session(target, wait_seconds=wait_seconds)
     return False, True
 
