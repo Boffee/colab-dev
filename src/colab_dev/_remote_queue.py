@@ -103,6 +103,16 @@ def _is_live(ticket: dict[str, Any], now: float) -> bool:
     return False
 
 
+def _sort_active(active: list[dict[str, Any]]) -> None:
+    active.sort(
+        key=lambda item: (
+            0 if item.get("status") == "running" else 1,
+            -int(item.get("priority") or 0),
+            int(item["id"]),
+        )
+    )
+
+
 @contextmanager
 def _locked_state() -> Iterator[tuple[list[dict[str, Any]], dict[int, dict[str, Any]], float]]:
     TICKETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -128,7 +138,7 @@ def _locked_state() -> Iterator[tuple[list[dict[str, Any]], dict[int, dict[str, 
                 active.append(t)
             else:
                 p.unlink(missing_ok=True)
-        active.sort(key=lambda item: int(item["id"]))
+        _sort_active(active)
         yield active, tombstones, now
     finally:
         try:
@@ -175,7 +185,7 @@ def _snapshot(
     return out
 
 
-def _cmd_enqueue(host: str, cmd: str) -> int:
+def _cmd_enqueue(host: str, cmd: str, priority: int = 0) -> int:
     with _locked_state() as (active, _, now):
         tid = _next_seq()
         is_head = not active
@@ -184,6 +194,7 @@ def _cmd_enqueue(host: str, cmd: str) -> int:
             "host": host,
             "cmd": cmd,
             "status": "running" if is_head else "queued",
+            "priority": priority,
             "pid": None,
             "enqueued_at": now,
             "started_at": now if is_head else None,
@@ -192,7 +203,37 @@ def _cmd_enqueue(host: str, cmd: str) -> int:
         }
         _write_ticket(ticket)
         active.append(ticket)
+        _sort_active(active)
         print(json.dumps(_snapshot(active, now, tid=tid, status=ticket["status"])))
+    return 0
+
+
+def _cmd_priority(tid: int, spec: str) -> int:
+    with _locked_state() as (active, tombstones, now):
+        kind, ticket = _lookup_ticket(active, tombstones, tid)
+        if ticket is None:
+            print(json.dumps({"updated": False, **_snapshot(active, now, tid=tid, status=kind)}))
+            return 0
+        if ticket.get("status") == "running":
+            print(
+                json.dumps({"updated": False, **_snapshot(active, now, tid=tid, status="running")})
+            )
+            return 0
+        others = [t for t in active if t.get("status") == "queued" and int(t["id"]) != tid]
+        cur = int(ticket.get("priority") or 0)
+        if spec == "top":
+            target_p = max((int(t.get("priority") or 0) for t in others), default=0) + 1
+            new_p = max(cur, target_p)
+        elif spec == "bottom":
+            target_p = min((int(t.get("priority") or 0) for t in others), default=0) - 1
+            new_p = min(cur, target_p)
+        else:
+            new_p = int(spec)
+        ticket["priority"] = new_p
+        _write_ticket(ticket)
+        _sort_active(active)
+        snap = _snapshot(active, now, tid=tid, status=ticket["status"])
+        print(json.dumps({"updated": True, "priority": new_p, **snap}))
     return 0
 
 
@@ -283,8 +324,10 @@ def main(argv: list[str]) -> int:
     if not argv:
         return 2
     op = argv[0]
-    if op == "enqueue" and len(argv) == 3:
-        return _cmd_enqueue(argv[1], argv[2])
+    if op == "enqueue" and len(argv) in (3, 4):
+        return _cmd_enqueue(argv[1], argv[2], int(argv[3]) if len(argv) == 4 else 0)
+    if op == "priority" and len(argv) == 3:
+        return _cmd_priority(int(argv[1]), argv[2])
     if op == "poll" and len(argv) == 2:
         return _cmd_poll(int(argv[1]), promote=True)
     if op == "heartbeat" and len(argv) == 2:

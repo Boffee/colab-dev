@@ -38,11 +38,12 @@ colab-dev pull t4 outputs/report.json
 # Fast status/GPU check without waiting in the queue or re-syncing files/env
 colab-dev t4 --no-queue --no-sync --no-env nvidia-smi
 
-# Cap how long to wait behind other queued jobs (0 to fail fast)
-colab-dev a100 --queue-wait 5m pytest tests/
+# Cap how long to wait behind other queued jobs (0 to fail fast) or raise priority (default: 0)
+colab-dev a100 --queue-wait 5m --priority 10 pytest tests/
 
-# Inspect active runtimes, live FIFO queue & compute balance, or cancel/stop jobs
+# Inspect active runtimes, live queue & balance, reprioritize, or cancel/stop jobs
 colab-dev ls
+colab-dev queue a100             # list full queue (or: top <id> / bottom <id> / priority <id> <N>)
 colab-dev cancel t4              # cancel running job (or `cancel t4 <id>` / `--all`)
 colab-dev stop t4
 colab-dev stop --all

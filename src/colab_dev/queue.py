@@ -196,6 +196,37 @@ def cancel_remote_jobs(
     return canceled if isinstance(canceled, list) else []
 
 
+def reprioritize_remote_job(session_name: str, job_id: int, spec: str) -> dict[str, Any]:
+    """Update a queued job's priority (`top`, `bottom`, or integer string)."""
+    ensure_remote_queue_script(session_name, reuse_mux=True)
+    return _run_queue_cmd(session_name, ["priority", str(job_id), spec], timeout=20.0)
+
+
+def format_queue_lines(
+    queue: list[dict[str, Any]],
+    now: float,
+    *,
+    include_running: bool = True,
+) -> list[str]:
+    """Format one readable line per queue entry (with ID, status, optional priority, host, cmd)."""
+    lines: list[str] = []
+    for pos, ticket in enumerate(queue, start=1):
+        status = str(ticket.get("status") or "queued")
+        if not include_running and status == "running":
+            continue
+        prio = int(ticket.get("priority") or 0)
+        prio_tag = f", p={prio}" if prio != 0 else ""
+        raw_since = ticket.get("started_at") if status == "running" else ticket.get("enqueued_at")
+        since = float(now if raw_since is None else raw_since)
+        host = str(ticket.get("host") or "")
+        cmd = str(ticket.get("cmd") or "")
+        lines.append(
+            f"#{ticket['id']} {status} (pos {pos}{prio_tag}, {_format_elapsed(now - since)}, "
+            f"{host}): {cmd}"
+        )
+    return lines
+
+
 def format_queue_summary(queue: list[dict[str, Any]], now: float) -> str | None:
     """Format a compact one-line queue summary for `colab-dev ls` / warnings."""
     if not queue:
@@ -278,13 +309,14 @@ def acquire_queue_slot(
     session_name: str,
     cmd_argv: list[str],
     *,
+    priority: int = 0,
     queue_wait_seconds: int | None = None,
     reuse_mux: bool = False,
 ) -> Iterator[QueueSlot]:
-    """Enqueue on the VM, wait in FIFO order until promoted to `running`, and release on exit."""
+    """Enqueue on the VM, wait in priority/FIFO order until promoted, and release on exit."""
     ensure_remote_queue_script(session_name, reuse_mux=reuse_mux)
     host = socket.gethostname().split(".", 1)[0] or "local"
-    snap = _run_queue_cmd(session_name, ["enqueue", host, _summarize_cmd(cmd_argv)])
+    snap = _run_queue_cmd(session_name, ["enqueue", host, _summarize_cmd(cmd_argv), str(priority)])
     ticket_id = int(snap["id"])
     wait_started = time.monotonic()
     deadline = None if queue_wait_seconds is None else wait_started + max(0, queue_wait_seconds)

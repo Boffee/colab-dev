@@ -50,8 +50,10 @@ from colab_dev.queue import (
     QueueSlot,
     acquire_queue_slot,
     cancel_remote_jobs,
+    format_queue_lines,
     format_queue_summary,
     list_remote_queue,
+    reprioritize_remote_job,
     wrap_exec_command,
 )
 from colab_dev.skill import (
@@ -113,6 +115,7 @@ SUBCOMMANDS = frozenset(
         "pull",
         "config",
         "ls",
+        "queue",
         "cancel",
         "stop",
         "setup",
@@ -125,7 +128,17 @@ SUBCOMMANDS = frozenset(
     }
 )
 _RUN_VALUE_FLAGS = frozenset(
-    {"--add", "--uv-args", "--idle", "--wait", "--queue-wait", "--timeout", "--env", "--pull"}
+    {
+        "--add",
+        "--uv-args",
+        "--idle",
+        "--wait",
+        "--queue-wait",
+        "--priority",
+        "--timeout",
+        "--env",
+        "--pull",
+    }
 )
 _RUN_BOOL_FLAGS = frozenset(
     {"--std-mem", "--fresh", "--no-sync", "--no-env", "--reinstall", "--raw", "--no-queue"}
@@ -353,6 +366,7 @@ def _session_turn(
     with acquire_queue_slot(
         target.session_name,
         cmd_label,
+        priority=getattr(args, "priority", 0),
         queue_wait_seconds=queue_wait_s,
         reuse_mux=reused,
     ) as slot:
@@ -615,16 +629,75 @@ def _cmd_ls(_args: argparse.Namespace) -> int:
             parts.append(f"extra_paths={len(cfg.syncs)}")
         if cfg.env:
             parts.append(f"env={','.join(sorted(cfg.env))}")
-        if (qinfo := list_remote_queue(s)) is not None and qinfo[0]:
+        qinfo = list_remote_queue(s)
+        if qinfo is not None and qinfo[0]:
             if qsum := format_queue_summary(qinfo[0], qinfo[1]):
                 parts.append(qsum)
         print(f"  {s}: {' | '.join(parts)}")
         for spec in cfg.syncs:
             print(f"    + {spec.format_short()}")
+        if qinfo is not None and qinfo[0]:
+            for qline in format_queue_lines(qinfo[0], qinfo[1], include_running=False):
+                print(f"    queue {qline}")
 
     usage = run_colab(["usage"], capture=True, check=False)
     if usage.returncode == 0 and usage.stdout.strip():
         print("\n" + usage.stdout.strip())
+    return 0
+
+
+def _cmd_queue(args: argparse.Namespace) -> int:
+    session = parse_target(args.target).session_name
+    action = args.action
+    if action == "ls":
+        if args.job_id is not None or args.value is not None:
+            print("[colab-dev] Usage: `colab-dev queue <target> [ls]`", file=sys.stderr)
+            return 2
+    elif action in ("top", "bottom"):
+        if args.job_id is None or args.value is not None:
+            print(
+                f"[colab-dev] Usage: `colab-dev queue <target> {action} <job_id>`", file=sys.stderr
+            )
+            return 2
+    elif action == "priority":
+        if args.job_id is None or args.value is None:
+            print(
+                "[colab-dev] Usage: `colab-dev queue <target> priority <job_id> <N>`",
+                file=sys.stderr,
+            )
+            return 2
+
+    ensure_ssh_config()
+    if not check_control_master(session) and not session_exists(session):
+        raise RuntimeError(f"Runtime '{session}' is not running.")
+
+    if action == "ls":
+        qinfo = list_remote_queue(session)
+        if qinfo is None or not qinfo[0]:
+            print(f"[colab-dev] Queue on {session} is empty.")
+            return 0
+        for line in format_queue_lines(qinfo[0], qinfo[1], include_running=True):
+            print(line)
+        return 0
+
+    assert args.job_id is not None
+    spec = action if action in ("top", "bottom") else str(args.value)
+    res = reprioritize_remote_job(session, int(args.job_id), spec)
+    if not res.get("updated"):
+        status = res.get("status")
+        if status == "running":
+            print(
+                f"[colab-dev] Job #{args.job_id} on {session} is already running.", file=sys.stderr
+            )
+        else:
+            print(
+                f"[colab-dev] Job #{args.job_id} not found in queue on {session}.", file=sys.stderr
+            )
+        return 1
+    print(
+        f"[colab-dev] Updated #{args.job_id} on {session} "
+        f"(priority={res['priority']}, pos {res['position']})."
+    )
     return 0
 
 
@@ -951,6 +1024,12 @@ def _add_runtime_flags(p: argparse.ArgumentParser, *, include_exec_flags: bool =
         default=None,
         help="Max time to wait in the runtime queue (e.g. 5m, 0 to fail fast)",
     )
+    p.add_argument(
+        "--priority",
+        type=int,
+        default=0,
+        help="Queue priority (higher runs sooner; default: 0)",
+    )
     if include_exec_flags:
         p.add_argument(
             "--raw", action="store_true", help="Do not prepend remote `.venv/bin` to PATH"
@@ -987,6 +1066,7 @@ def build_parser() -> argparse.ArgumentParser:
         "  colab-dev config t4 --idle 45m --env K=V       Persist auto-stop & env vars on t4\n"
         "  colab-dev pull t4 outputs/report.json          Copy a remote file back locally\n"
         "  colab-dev ls                                   View runtimes, queue & balance\n"
+        "  colab-dev queue t4 [top|bottom|priority ...]   Inspect or reprioritize queue\n"
         "  colab-dev cancel t4 [JOB_ID]                   Cancel running/queued job\n"
         "  colab-dev stop t4                              Stop runtime & clear session config\n"
         "\n"
@@ -1056,6 +1136,21 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("ls", help="Show active runtimes, settings, and compute balance").set_defaults(
         func=_cmd_ls
     )
+
+    p_queue = sub.add_parser("queue", help="Inspect or reprioritize queued jobs on a runtime")
+    p_queue.add_argument("target", help="Running runtime target (e.g. t4, a100:2)")
+    p_queue.add_argument(
+        "action",
+        nargs="?",
+        default="ls",
+        choices=["ls", "top", "bottom", "priority"],
+        help="Action: ls (default), top <id>, bottom <id>, or priority <id> <N>",
+    )
+    p_queue.add_argument("job_id", nargs="?", type=int, default=None, help="Queued job ID")
+    p_queue.add_argument(
+        "value", nargs="?", type=int, default=None, help="Priority integer (for `priority`)"
+    )
+    p_queue.set_defaults(func=_cmd_queue)
 
     p_cancel = sub.add_parser("cancel", help="Cancel a queued or running job on a runtime")
     p_cancel.add_argument("target", help="Running runtime target (e.g. t4, a100:2)")

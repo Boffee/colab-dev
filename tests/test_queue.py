@@ -376,3 +376,123 @@ def test_watchdog_remote_is_busy_checks_queue(monkeypatch: pytest.MonkeyPatch):
         ),
     )
     assert wd_mod._remote_is_busy("colab-a100") is False
+
+
+def test_remote_queue_priority_ordering_and_reprioritize(tmp_path: Path):
+    _, e1, _ = _run_queue_script(tmp_path, "enqueue", "host-a", "running-job")
+    _, e2, _ = _run_queue_script(tmp_path, "enqueue", "host-b", "normal-1", "0")
+    _, e3, _ = _run_queue_script(tmp_path, "enqueue", "host-c", "high-prio", "10")
+    _, e4, _ = _run_queue_script(tmp_path, "enqueue", "host-d", "low-prio", "-5")
+    assert e1["status"] == "running" and e1["position"] == 1
+    assert e2["position"] == 2
+    # High-priority job 3 jumps ahead of job 2 (but never ahead of running job 1).
+    assert e3["status"] == "queued" and e3["position"] == 2
+    assert e4["position"] == 4
+
+    # Cannot reprioritize an already-running job.
+    rc, res_running, _ = _run_queue_script(tmp_path, "priority", "1", "top")
+    assert rc == 0 and res_running["updated"] is False and res_running["status"] == "running"
+
+    # `top` bumps job 4 ahead of job 3 (priority becomes 11).
+    rc, res_top, _ = _run_queue_script(tmp_path, "priority", "4", "top")
+    assert rc == 0 and res_top["updated"] is True
+    assert res_top["priority"] == 11 and res_top["position"] == 2
+    assert [t["id"] for t in res_top["queue"]] == [1, 4, 3, 2]
+
+    # `bottom` sends job 3 to the back (priority becomes -1).
+    rc, res_bot, _ = _run_queue_script(tmp_path, "priority", "3", "bottom")
+    assert rc == 0 and res_bot["updated"] is True
+    assert res_bot["priority"] == -1 and res_bot["position"] == 4
+    assert [t["id"] for t in res_bot["queue"]] == [1, 4, 2, 3]
+
+    # Explicit integer priority puts job 2 ahead of job 4.
+    rc, res_set, _ = _run_queue_script(tmp_path, "priority", "2", "20")
+    assert rc == 0 and res_set["updated"] is True and res_set["position"] == 2
+    assert [t["id"] for t in res_set["queue"]] == [1, 2, 4, 3]
+
+    # When job 1 releases, job 2 (highest priority) promotes while job 4 stays queued.
+    _run_queue_script(tmp_path, "release", "1")
+    _, p4, _ = _run_queue_script(tmp_path, "poll", "4")
+    assert p4["status"] == "queued" and p4["position"] == 2
+    _, p2, _ = _run_queue_script(tmp_path, "poll", "2")
+    assert p2["status"] == "running" and p2["position"] == 1
+
+
+def test_cli_priority_flag_and_queue_subcommand(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    parser = cli_mod.build_parser()
+
+    # Negative and positive --priority values survive shorthand rewrite and `--` insertion.
+    for raw_prio, expected in (("10", 10), ("-5", -5)):
+        rewritten = cli_mod._rewrite_shorthand_argv(
+            ["a100", "--priority", raw_prio, "pytest", "-k", "fast"]
+        )
+        idx = cli_mod._first_subcommand_index(rewritten)
+        final = [*rewritten[:idx], *cli_mod._insert_command_separator(rewritten[idx:])]
+        parsed = parser.parse_args(final)
+        assert parsed.priority == expected
+        assert parsed.command == ["pytest", "-k", "fast"]
+
+    monkeypatch.setattr(cli_mod, "ensure_ssh_config", lambda: Path("/tmp/ssh_config"))
+    monkeypatch.setattr(cli_mod, "check_control_master", lambda _s: True)
+    monkeypatch.setattr(
+        cli_mod,
+        "list_remote_queue",
+        lambda _s: (
+            [
+                {
+                    "id": 1,
+                    "host": "mbp",
+                    "cmd": "python train.py",
+                    "status": "running",
+                    "priority": 0,
+                    "started_at": 40.0,
+                },
+                {
+                    "id": 2,
+                    "host": "mbp",
+                    "cmd": "pytest",
+                    "status": "queued",
+                    "priority": 10,
+                    "enqueued_at": 80.0,
+                },
+            ],
+            100.0,
+        ),
+    )
+
+    assert cli_mod._cmd_queue(parser.parse_args(["queue", "a100"])) == 0
+    out = capsys.readouterr().out
+    assert "#1 running (pos 1, 1m00s, mbp): python train.py" in out
+    assert "#2 queued (pos 2, p=10, 20s, mbp): pytest" in out
+
+    seen: list[tuple[str, int, str]] = []
+
+    def fake_reprio(session: str, job_id: int, spec: str):
+        seen.append((session, job_id, spec))
+        if job_id == 1:
+            return {"updated": False, "status": "running", "id": 1}
+        return {"updated": True, "id": job_id, "priority": 11, "position": 2}
+
+    monkeypatch.setattr(cli_mod, "reprioritize_remote_job", fake_reprio)
+
+    assert cli_mod._cmd_queue(parser.parse_args(["queue", "a100", "top", "2"])) == 0
+    assert "Updated #2 on colab-a100 (priority=11, pos 2)." in capsys.readouterr().out
+    assert cli_mod._cmd_queue(parser.parse_args(["queue", "a100", "bottom", "2"])) == 0
+    capsys.readouterr()
+    assert cli_mod._cmd_queue(parser.parse_args(["queue", "a100", "priority", "2", "-3"])) == 0
+    capsys.readouterr()
+    assert seen == [
+        ("colab-a100", 2, "top"),
+        ("colab-a100", 2, "bottom"),
+        ("colab-a100", 2, "-3"),
+    ]
+
+    # Running job returns 1 with clear stderr; missing args return 2.
+    assert cli_mod._cmd_queue(parser.parse_args(["queue", "a100", "top", "1"])) == 1
+    assert "already running" in capsys.readouterr().err
+    assert cli_mod._cmd_queue(parser.parse_args(["queue", "a100", "top"])) == 2
+    assert cli_mod._cmd_queue(parser.parse_args(["queue", "a100", "priority", "2"])) == 2
+    capsys.readouterr()
